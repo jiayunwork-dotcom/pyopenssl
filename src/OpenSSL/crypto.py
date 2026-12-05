@@ -27,6 +27,7 @@ from cryptography.hazmat.primitives.asymmetric import (
     ed25519,
     rsa,
 )
+from cryptography.hazmat.primitives.serialization import Encoding
 
 from OpenSSL._util import StrOrBytesPath
 from OpenSSL._util import (
@@ -57,6 +58,7 @@ __all__ = [
     "X509",
     "Error",
     "PKey",
+    "RevocationPolicy",
     "X509Name",
     "X509Store",
     "X509StoreContext",
@@ -234,6 +236,18 @@ def _get_asn1_time(timestamp: Any) -> bytes | None:
         string_result = _ffi.buffer(string_data, string_length)[:]
         _lib.ASN1_GENERALIZEDTIME_free(generalized_timestamp[0])
         return string_result
+
+
+def _as_utc_datetime(value: datetime.datetime) -> datetime.datetime:
+    """
+    Normalize a :class:`datetime.datetime` to a timezone-aware UTC datetime.
+
+    Naive datetimes are interpreted as UTC, matching the UTC times carried by
+    CRL ``thisUpdate``/``nextUpdate`` fields.
+    """
+    if value.tzinfo is None:
+        return value.replace(tzinfo=datetime.timezone.utc)
+    return value.astimezone(datetime.timezone.utc)
 
 
 class _X509NameInvalidator:
@@ -1489,6 +1503,242 @@ class X509StoreContextError(Exception):
         self.certificate = certificate
 
 
+class _RevocationPolicyCRL(typing.NamedTuple):
+    """
+    A validated CRL selected for one issuing certificate.
+
+    Only the immutable data needed to apply the policy is retained, so the
+    policy is unaffected by later mutation of the objects passed to its
+    constructor.
+    """
+
+    this_update: datetime.datetime
+    next_update: datetime.datetime
+    revoked_serials: dict[int, datetime.datetime]
+
+
+def _revocation_rejection(
+    certificate: X509, depth: int, error_code: int, message: str
+) -> X509StoreContextError:
+    """
+    Build the :class:`X509StoreContextError` used when a policy rejects a
+    certificate pair. The ``errors`` layout matches the one produced by
+    :meth:`X509StoreContext._exception_from_context`.
+    """
+    return X509StoreContextError(
+        message, [error_code, depth, message], certificate
+    )
+
+
+class RevocationPolicy:
+    """
+    A fixed revocation policy backed by a list of complete, directly-signed
+    certificate revocation lists.
+
+    A policy is constructed from pairs of an issuing :class:`X509`
+    certificate and a ``cryptography.x509.CertificateRevocationList``. The
+    list may be empty, in which case no revocation checks are performed.
+
+    Every CRL is validated at construction time: its issuer name must match
+    the paired certificate's subject, its signature must verify against the
+    paired certificate's public key, and its ``nextUpdate`` must be later
+    than its ``thisUpdate``. For a given issuing certificate and
+    ``thisUpdate``, the DER encoding of the CRL must be identical across all
+    supplied pairs. Any invalid argument raises :class:`ValueError`.
+
+    The ``at`` argument is the UTC time at which revocation is evaluated; it
+    only affects revocation checking (it is never used for ordinary
+    certificate validity).
+
+    When a verified chain is checked, adjacent ``(child, issuer)`` pairs are
+    examined from the leaf towards the trust anchor; the chain tail (the
+    trust anchor itself) is not checked. CRLs are looked up by the complete
+    DER encoding of the issuing certificate. Issuers without any configured
+    CRL are left unchecked. For a configured issuer, the newest CRL whose
+    ``thisUpdate`` is not after ``at`` is selected; the check rejects when no
+    such CRL exists, when ``at`` is not before the CRL's ``nextUpdate``, or
+    when the CRL revokes the child's serial number at a revocation time not
+    after ``at``. A rejection never causes another chain to be tried or an
+    older CRL to be used.
+
+    :param crls: A list of ``(X509,
+        cryptography.x509.CertificateRevocationList)`` pairs.
+    :param datetime at: The UTC evaluation time for revocation checks. A
+        naive datetime is interpreted as UTC.
+    """
+
+    def __init__(
+        self,
+        crls: Sequence[tuple[X509, x509.CertificateRevocationList]],
+        *,
+        at: datetime.datetime,
+    ) -> None:
+        if not isinstance(at, datetime.datetime):
+            raise ValueError("at must be a datetime.datetime instance")
+        self._at = _as_utc_datetime(at)
+
+        if isinstance(crls, (str, bytes)) or not isinstance(crls, Sequence):
+            raise ValueError(
+                "crls must be a sequence of (X509, "
+                "CertificateRevocationList) pairs"
+            )
+
+        # Keyed by the complete DER encoding of the issuing certificate.
+        crls_by_issuer: dict[bytes, list[_RevocationPolicyCRL]] = {}
+        # (issuer DER, thisUpdate) -> the unique CRL DER for that slot.
+        seen: dict[tuple[bytes, datetime.datetime], bytes] = {}
+
+        for pair in crls:
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError(
+                    "each element of crls must be a (X509, "
+                    "CertificateRevocationList) pair"
+                )
+
+            issuer_cert, crl = pair
+            if not isinstance(issuer_cert, X509):
+                raise ValueError(
+                    "the first element of each crls pair must be an "
+                    "OpenSSL.crypto.X509 instance"
+                )
+            if not isinstance(crl, x509.CertificateRevocationList):
+                raise ValueError(
+                    "the second element of each crls pair must be a "
+                    "cryptography.x509.CertificateRevocationList instance"
+                )
+
+            issuer = issuer_cert.to_cryptography()
+            if crl.issuer != issuer.subject:
+                raise ValueError(
+                    "the CRL issuer name does not match the subject of the "
+                    "paired issuing certificate"
+                )
+
+            try:
+                # The certificate's public key type is wider than the set of
+                # keys CRL signature verification accepts; an incompatible
+                # key raises below and is treated as an invalid signature.
+                signature_valid = crl.is_signature_valid(
+                    typing.cast(Any, issuer.public_key())
+                )
+            except Exception:
+                # An unsupported algorithm or an incompatible key type means
+                # the CRL cannot be accepted as directly signed by the
+                # paired certificate.
+                signature_valid = False
+            if not signature_valid:
+                raise ValueError(
+                    "the CRL signature is not valid for the paired issuing "
+                    "certificate"
+                )
+
+            this_update = crl.last_update_utc
+            next_update = crl.next_update_utc
+            if next_update is None or not next_update > this_update:
+                raise ValueError(
+                    "a CRL's nextUpdate must be present and later than its "
+                    "thisUpdate"
+                )
+
+            issuer_der = dump_certificate(FILETYPE_ASN1, issuer_cert)
+            crl_der = crl.public_bytes(Encoding.DER)
+            slot = (issuer_der, this_update)
+
+            previous_der = seen.get(slot)
+            if previous_der is not None:
+                if previous_der != crl_der:
+                    raise ValueError(
+                        "CRLs for the same issuing certificate and "
+                        "thisUpdate must have identical DER encoding"
+                    )
+                # The same CRL supplied more than once; the fixed policy
+                # only needs one copy.
+                continue
+            seen[slot] = crl_der
+
+            revoked_serials = {
+                revoked_certificate.serial_number: (
+                    revoked_certificate.revocation_date_utc
+                )
+                for revoked_certificate in crl
+            }
+            policy_crl = _RevocationPolicyCRL(
+                this_update=this_update,
+                next_update=next_update,
+                revoked_serials=revoked_serials,
+            )
+            crls_by_issuer.setdefault(issuer_der, []).append(policy_crl)
+
+        self._crls_by_issuer = crls_by_issuer
+
+    @property
+    def at(self) -> datetime.datetime:
+        """The timezone-aware UTC time at which revocation is evaluated."""
+        return self._at
+
+    def check_chain(self, chain: Sequence[X509]) -> None:
+        """
+        Check every adjacent child/issuer pair of a verified chain.
+
+        The chain is ordered from the leaf certificate (index ``0``) toward
+        the trust anchor. The final certificate (the chain tail) is never
+        checked as a child.
+
+        :raises X509StoreContextError: If the policy rejects any pair. The
+            exception's ``certificate`` attribute is the child certificate
+            that failed the check.
+        """
+        for depth in range(len(chain) - 1):
+            child = chain[depth]
+            issuer = chain[depth + 1]
+            self._check_pair(child, issuer, depth)
+
+    def _check_pair(self, child: X509, issuer: X509, depth: int) -> None:
+        issuer_der = dump_certificate(FILETYPE_ASN1, issuer)
+        policy_crls = self._crls_by_issuer.get(issuer_der)
+
+        # No CRL is configured for this issuer: preserve the old behavior and
+        # do not perform a revocation check for this pair.
+        if policy_crls is None:
+            return
+
+        eligible = [
+            policy_crl
+            for policy_crl in policy_crls
+            if policy_crl.this_update <= self._at
+        ]
+        if not eligible:
+            raise _revocation_rejection(
+                child,
+                depth,
+                _lib.X509_V_ERR_UNABLE_TO_GET_CRL,
+                "unable to get certificate CRL",
+            )
+
+        # Use the newest CRL whose thisUpdate is not after ``at``. A rejection
+        # here must never fall back to an older CRL.
+        selected = max(eligible, key=lambda policy_crl: policy_crl.this_update)
+
+        if self._at >= selected.next_update:
+            raise _revocation_rejection(
+                child,
+                depth,
+                _lib.X509_V_ERR_CRL_HAS_EXPIRED,
+                "CRL has expired",
+            )
+
+        revocation_time = selected.revoked_serials.get(
+            child.get_serial_number()
+        )
+        if revocation_time is not None and revocation_time <= self._at:
+            raise _revocation_rejection(
+                child,
+                depth,
+                _lib.X509_V_ERR_CERT_REVOKED,
+                "certificate revoked",
+            )
+
+
 class X509StoreContext:
     """
     An X.509 store context.
@@ -1503,6 +1753,9 @@ class X509StoreContext:
     :param chain: List of untrusted certificates that may be used for building
         the certificate chain. May be ``None``.
     :type chain: :class:`list` of :class:`X509`
+    :param RevocationPolicy revocation: An optional :class:`RevocationPolicy`
+        applied to the chain that OpenSSL verified. When omitted, no extra
+        revocation checking is performed.
     """
 
     def __init__(
@@ -1510,10 +1763,18 @@ class X509StoreContext:
         store: X509Store,
         certificate: X509,
         chain: Sequence[X509] | None = None,
+        revocation: RevocationPolicy | None = None,
     ) -> None:
         self._store = store
         self._cert = certificate
         self._chain = self._build_certificate_stack(chain)
+        if revocation is not None and not isinstance(
+            revocation, RevocationPolicy
+        ):
+            raise TypeError(
+                "revocation must be a RevocationPolicy instance or None"
+            )
+        self._revocation = revocation
 
     @staticmethod
     def _build_certificate_stack(
@@ -1606,6 +1867,38 @@ class X509StoreContext:
         """
         self._store = store
 
+    @staticmethod
+    def _chain_from_store_context(store_ctx: Any) -> list[X509]:
+        # Note: X509_STORE_CTX_get1_chain returns a deep copy of the chain.
+        cert_stack = _lib.X509_STORE_CTX_get1_chain(store_ctx)
+        _openssl_assert(cert_stack != _ffi.NULL)
+
+        result = []
+        for i in range(_lib.sk_X509_num(cert_stack)):
+            cert = _lib.sk_X509_value(cert_stack, i)
+            _openssl_assert(cert != _ffi.NULL)
+            pycert = X509._from_raw_x509_ptr(cert)
+            result.append(pycert)
+
+        # Free the stack but not the members which are freed by the X509
+        # class.
+        _lib.sk_X509_free(cert_stack)
+        return result
+
+    def _verify_and_get_chain(self) -> list[X509]:
+        """
+        Run the native verification, extract the chain OpenSSL validated and
+        apply the optional revocation policy to exactly that chain.
+
+        :raises X509StoreContextError: If native verification or the
+            revocation policy rejects the chain.
+        """
+        store_ctx = self._verify_certificate()
+        chain = self._chain_from_store_context(store_ctx)
+        if self._revocation is not None:
+            self._revocation.check_chain(chain)
+        return chain
+
     def verify_certificate(self) -> None:
         """
         Verify a certificate in a context.
@@ -1616,7 +1909,11 @@ class X509StoreContext:
           certificate in the context. Sets ``certificate`` attribute to
           indicate which certificate caused the error.
         """
-        self._verify_certificate()
+        if self._revocation is None:
+            # Preserve the original path exactly when no policy is attached.
+            self._verify_certificate()
+        else:
+            self._verify_and_get_chain()
 
     def get_verified_chain(self) -> list[X509]:
         """
@@ -1629,22 +1926,7 @@ class X509StoreContext:
 
         .. versionadded:: 20.0
         """
-        store_ctx = self._verify_certificate()
-
-        # Note: X509_STORE_CTX_get1_chain returns a deep copy of the chain.
-        cert_stack = _lib.X509_STORE_CTX_get1_chain(store_ctx)
-        _openssl_assert(cert_stack != _ffi.NULL)
-
-        result = []
-        for i in range(_lib.sk_X509_num(cert_stack)):
-            cert = _lib.sk_X509_value(cert_stack, i)
-            _openssl_assert(cert != _ffi.NULL)
-            pycert = X509._from_raw_x509_ptr(cert)
-            result.append(pycert)
-
-        # Free the stack but not the members which are freed by the X509 class.
-        _lib.sk_X509_free(cert_stack)
-        return result
+        return self._verify_and_get_chain()
 
 
 def load_certificate(type: int, buffer: bytes) -> X509:

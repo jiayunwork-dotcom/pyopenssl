@@ -99,6 +99,29 @@ X509StoreContext objects
 .. autoclass:: X509StoreContext
                :members:
 
+.. _openssl-revocationpolicy:
+
+RevocationPolicy objects
+------------------------
+
+.. autoclass:: RevocationPolicy
+               :members:
+
+A :class:`RevocationPolicy` is passed as the ``revocation`` argument to
+:class:`X509StoreContext` (and to :class:`OpenSSL.SSL.Connection`) to apply a
+fixed set of directly-signed CRLs to the chain that OpenSSL verified. The
+policy checks each adjacent child/issuer pair of the verified chain (the
+chain tail is not checked), keying CRLs by the issuing certificate's complete
+DER encoding. Issuers without a configured CRL are left unchecked.
+
+The ``at`` argument is the UTC time at which revocation is evaluated. For
+each configured issuer, the newest CRL with ``thisUpdate <= at`` is selected;
+a pair is rejected when no such CRL exists, when ``at >= nextUpdate``, or
+when the selected CRL revokes the child certificate's serial number at a
+revocation time not later than ``at``. A rejection raises
+:class:`X509StoreContextError` for :class:`X509StoreContext` and makes a
+:class:`OpenSSL.SSL.Connection` permanently unusable.
+
 .. _openssl-pkey:
 
 X509StoreFlags constants

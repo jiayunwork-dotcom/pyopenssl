@@ -4,6 +4,29 @@ Changelog
 Versions are year-based with a strict backward-compatibility policy.
 The third digit is only for regressions.
 
+26.6.0 (unreleased)
+-------------------
+
+Backward-incompatible changes:
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Deprecations:
+^^^^^^^^^^^^^
+
+Changes:
+^^^^^^^^
+
+- Added ``OpenSSL.crypto.RevocationPolicy``, which applies a fixed,
+  time-bounded set of complete directly-signed CRLs to the chain verified by
+  ``X509StoreContext`` (via the new ``revocation`` argument) and to
+  ``OpenSSL.SSL.Connection`` clients configured with ``VERIFY_PEER`` and no
+  custom verification callback. Policy rejections raise
+  ``X509StoreContextError`` for offline verification and lock the TLS
+  connection with ``OpenSSL.SSL.Error``; misuse of the TLS integration or
+  calling ``Connection.set_session`` on a policy connection raises
+  ``ValueError``.
+
+
 26.5.1 (2026-12-02)
 -------------------
 

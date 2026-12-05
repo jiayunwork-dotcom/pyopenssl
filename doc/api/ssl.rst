@@ -156,7 +156,7 @@ Context, Connection.
 .. autoclass:: Session
 
 
-.. py:class:: Connection(context, socket)
+.. py:class:: Connection(context, socket, revocation=None)
    :noindex:
 
     A class representing SSL connections.
@@ -166,6 +166,15 @@ Context, Connection.
     *None*; in this case, the Connection is created with a memory BIO: see
     the :py:meth:`bio_read`, :py:meth:`bio_write`, and :py:meth:`bio_shutdown`
     methods.
+
+    *revocation* may be a :class:`OpenSSL.crypto.RevocationPolicy` to apply
+    to the peer certificate chain after the handshake verifies it. It is only
+    supported on client connections configured with :data:`VERIFY_PEER` and
+    no custom verification callback; passing a policy in any other
+    configuration, or calling :py:meth:`Connection.set_session` on a
+    connection that has one, raises :class:`ValueError`. Once the policy
+    rejects the chain, every later handshake or read/write call raises
+    :class:`Error`.
 
 .. py:exception:: Error
 

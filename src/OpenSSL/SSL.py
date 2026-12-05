@@ -49,8 +49,10 @@ from OpenSSL.crypto import (
     FILETYPE_PEM,
     X509,
     PKey,
+    RevocationPolicy,
     X509Name,
     X509Store,
+    X509StoreContextError,
     _EllipticCurve,
     _PassphraseHelper,
     _PrivateKey,
@@ -1937,7 +1939,10 @@ class Connection:
     ] = WeakValueDictionary()
 
     def __init__(
-        self, context: Context, socket: socket.socket | None = None
+        self,
+        context: Context,
+        socket: socket.socket | None = None,
+        revocation: RevocationPolicy | None = None,
     ) -> None:
         """
         Create a new Connection object, using the given OpenSSL.SSL.Context
@@ -1945,6 +1950,13 @@ class Connection:
 
         :param context: An SSL Context to use for this connection
         :param socket: The socket to use for transport layer
+        :param revocation: An optional :class:`OpenSSL.crypto.RevocationPolicy`
+            applied to the peer certificate chain once the handshake has
+            verified it. This is only supported on client connections using
+            :const:`VERIFY_PEER` without a custom verification callback. Each
+            connection keeps its own policy even when connections share a
+            :class:`Context`. When omitted, revocation checking behaves as
+            before.
         """
         if not isinstance(context, Context):
             raise TypeError("context must be a Context instance")
@@ -1982,6 +1994,30 @@ class Connection:
         # do not point to a dangling reference
         self._verify_helper = context._verify_helper
         self._verify_callback = context._verify_callback
+
+        # Per-connection revocation policy. The policy is checked against the
+        # chain OpenSSL verified, independently of the Context and of any
+        # other Connection sharing it.
+        self._revocation_policy: RevocationPolicy | None = None
+        self._revocation_checked = False
+        self._revocation_failed: Error | None = None
+        if revocation is not None:
+            if not isinstance(revocation, RevocationPolicy):
+                raise ValueError(
+                    "revocation must be a RevocationPolicy instance or None"
+                )
+            verify_mode = _lib.SSL_get_verify_mode(self._ssl)
+            if not (verify_mode & _lib.SSL_VERIFY_PEER):
+                raise ValueError(
+                    "a RevocationPolicy is only supported on connections "
+                    "whose verification mode includes VERIFY_PEER"
+                )
+            if self._verify_callback is not None:
+                raise ValueError(
+                    "a RevocationPolicy cannot be used together with a custom "
+                    "verification callback"
+                )
+            self._revocation_policy = revocation
 
         # And likewise for the cookie callbacks
         self._cookie_generate_helper = context._cookie_generate_helper
@@ -2078,6 +2114,63 @@ class Connection:
             pass
         else:
             _raise_current_error()
+
+    def _revocation_guard(self) -> None:
+        """
+        Raise the persistent :class:`Error` recorded when this connection's
+        revocation policy rejected the peer chain.
+
+        Once a policy has rejected the chain the connection is never usable
+        again: every later handshake or read/write call fails with
+        :class:`Error`.
+        """
+        if self._revocation_failed is not None:
+            raise self._revocation_failed
+
+    def _check_revocation_policy(self) -> None:
+        """
+        Apply this connection's :class:`~OpenSSL.crypto.RevocationPolicy` to
+        the chain OpenSSL verified, as soon as that chain is available.
+
+        The check runs after each native handshake/read/write operation but
+        before its result is delivered to the caller, so an explicit
+        ``do_handshake`` success and the data delivered by an implicit
+        handshake driven through ``send``/``recv`` are both gated by the
+        policy. While the chain is not yet available (for example while
+        waiting for more transport bytes), this is a no-op and the usual
+        :class:`WantReadError` is raised by the caller's error handling.
+
+        A rejection is remembered on the connection and converted into an
+        :class:`Error`; the underlying TLS state is left untouched so the
+        peer may finish its handshake, but this Connection can never be used.
+        """
+        policy = self._revocation_policy
+        if policy is None or self._revocation_checked:
+            return
+        if self._revocation_failed is not None:
+            raise self._revocation_failed
+
+        cert_stack = _lib.SSL_get0_verified_chain(self._ssl)
+        if cert_stack == _ffi.NULL:
+            return
+
+        chain = self._cert_stack_to_list(cert_stack)
+        try:
+            policy.check_chain(chain)
+        except X509StoreContextError as exc:
+            revocation_error = Error(
+                [
+                    (
+                        "OpenSSL",
+                        "RevocationPolicy",
+                        str(exc),
+                    )
+                ]
+            )
+            revocation_error.__cause__ = exc
+            self._revocation_failed = revocation_error
+            raise revocation_error
+        self._revocation_checked = True
 
     def get_context(self) -> Context:
         """
@@ -2274,6 +2367,7 @@ class Connection:
                       API, the value is ignored
         :return: The number of bytes written
         """
+        self._revocation_guard()
         # Backward compatibility
         buf = _text_to_bytes_and_warn("buf", buf)
 
@@ -2285,6 +2379,7 @@ class Connection:
                 )
 
             result = _lib.SSL_write(self._ssl, data, len(data))
+            self._check_revocation_policy()
             self._raise_ssl_error(self._ssl, result)
 
             return result
@@ -2302,6 +2397,7 @@ class Connection:
                       API, the value is ignored
         :return: The number of bytes written
         """
+        self._revocation_guard()
         buf = _text_to_bytes_and_warn("buf", buf)
 
         with _ffi.from_buffer(buf) as data:
@@ -2314,6 +2410,7 @@ class Connection:
                 result = _lib.SSL_write(
                     self._ssl, data + total_sent, min(left_to_send, 2147483647)
                 )
+                self._check_revocation_policy()
                 self._raise_ssl_error(self._ssl, result)
                 total_sent += result
                 left_to_send -= result
@@ -2329,11 +2426,13 @@ class Connection:
             all other flags are ignored.
         :return: The string read from the Connection
         """
+        self._revocation_guard()
         buf = _no_zero_allocator("char[]", bufsiz)
         if flags is not None and flags & socket.MSG_PEEK:
             result = _lib.SSL_peek(self._ssl, buf, bufsiz)
         else:
             result = _lib.SSL_read(self._ssl, buf, bufsiz)
+        self._check_revocation_policy()
         self._raise_ssl_error(self._ssl, result)
         return _ffi.buffer(buf, result)[:]
 
@@ -2358,6 +2457,7 @@ class Connection:
             all other flags are ignored.
         :return: The number of bytes read into the buffer.
         """
+        self._revocation_guard()
         if nbytes is None:
             nbytes = len(buffer)
         else:
@@ -2371,6 +2471,7 @@ class Connection:
             result = _lib.SSL_peek(self._ssl, buf, nbytes)
         else:
             result = _lib.SSL_read(self._ssl, buf, nbytes)
+        self._check_revocation_policy()
         self._raise_ssl_error(self._ssl, result)
 
         # This strange line is all to avoid a memory copy. The buffer protocol
@@ -2463,7 +2564,9 @@ class Connection:
 
         :return: None.
         """
+        self._revocation_guard()
         result = _lib.SSL_do_handshake(self._ssl)
+        self._check_revocation_policy()
         self._raise_ssl_error(self._ssl, result)
 
     def renegotiate_pending(self) -> bool:
@@ -3083,6 +3186,12 @@ class Connection:
 
         .. versionadded:: 0.14
         """
+        if self._revocation_policy is not None:
+            raise ValueError(
+                "set_session() is not supported on a Connection configured "
+                "with a RevocationPolicy"
+            )
+
         if not isinstance(session, Session):
             raise TypeError("session must be a Session instance")
 
