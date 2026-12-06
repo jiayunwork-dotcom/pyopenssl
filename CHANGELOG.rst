@@ -16,6 +16,16 @@ Deprecations:
 Changes:
 ^^^^^^^^
 
+- Added rotating server identity support to
+  ``OpenSSL.SSL.Context`` via ``Context(TLSv1_2_METHOD,
+  rotating_identity=True)`` and ``rotate_server_identity()``.  Each
+  ``Connection`` claims an immutable generation at construction and continues
+  to present that certificate and private key after later rotations;
+  ``Context.identity_generation()`` and ``Connection.identity_generation()``
+  report the current or claimed generation, respectively.  Rotating contexts
+  disable the legacy certificate/key mutators and the listed per-connection
+  state/session mutators, and disable session resumption.
+
 - Added ``OpenSSL.crypto.RevocationPolicy``, which applies a fixed,
   time-bounded set of complete directly-signed CRLs to the chain verified by
   ``X509StoreContext`` (via the new ``revocation`` argument) and to

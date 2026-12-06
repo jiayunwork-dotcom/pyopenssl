@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import socket
 import sys
+import threading
 import typing
 import warnings
 from collections.abc import Sequence
@@ -19,6 +20,7 @@ else:
     from typing_extensions import deprecated
 
 from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from OpenSSL._util import (
@@ -841,6 +843,99 @@ def _require_not_used(f: F) -> F:
     return typing.cast(F, inner)
 
 
+def _require_rotating_identity_mutation_allowed(f: F) -> F:
+    """Reject the legacy certificate/key mutators on rotating contexts."""
+
+    @wraps(f)
+    def inner(self: Context, *args: Any, **kwargs: Any) -> Any:
+        if self._rotating_identity:
+            raise ValueError(
+                "A rotating identity Context must publish certificates and "
+                "private keys with rotate_server_identity(); the legacy "
+                "certificate and private key setup methods are disabled"
+            )
+        return f(self, *args, **kwargs)
+
+    return typing.cast(F, inner)
+
+
+class _RotatingServerIdentity:
+    """An immutable published server identity generation."""
+
+    __slots__ = ("certificate", "generation", "private_key")
+
+    def __init__(
+        self,
+        generation: int,
+        certificate: X509,
+        private_key: PKey,
+    ) -> None:
+        self.generation = generation
+        self.certificate = certificate
+        self.private_key = private_key
+
+
+def _validate_expected_generation(expected_generation: Any) -> int:
+    # bool is a subclass of int, but True/False are not valid generations.
+    if isinstance(expected_generation, bool) or not isinstance(
+        expected_generation, int
+    ):
+        raise ValueError("expected_generation must be a non-negative integer")
+    if expected_generation < 0:
+        raise ValueError("expected_generation must be a non-negative integer")
+    return expected_generation
+
+
+def _build_rotating_server_identity(
+    cert_pem: Any, key_pem: Any, generation: int
+) -> _RotatingServerIdentity:
+    if not isinstance(cert_pem, bytes):
+        raise ValueError("cert_pem must be PEM-encoded certificate bytes")
+    if not isinstance(key_pem, bytes):
+        raise ValueError("key_pem must be PEM-encoded unencrypted key bytes")
+
+    try:
+        certificate = x509.load_pem_x509_certificate(cert_pem)
+    except Exception as exc:
+        raise ValueError("certificate PEM is invalid") from exc
+
+    try:
+        private_key = serialization.load_pem_private_key(
+            key_pem, password=None
+        )
+    except Exception as exc:
+        raise ValueError("private key PEM is invalid or is encrypted") from exc
+
+    try:
+        certificate_public_key = certificate.public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        key_public_key = private_key.public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    except Exception as exc:
+        raise ValueError(
+            "certificate and private key could not be compared"
+        ) from exc
+
+    if certificate_public_key != key_public_key:
+        raise ValueError(
+            "certificate and private key do not belong to the same key pair"
+        )
+
+    try:
+        py_certificate = X509.from_cryptography(certificate)
+        py_private_key = PKey.from_cryptography_key(private_key)
+    except Exception as exc:
+        raise ValueError(
+            "certificate and private key could not be loaded by OpenSSL"
+        ) from exc
+
+    return _RotatingServerIdentity(generation, py_certificate, py_private_key)
+
+
 class Context:
     """
     :class:`OpenSSL.SSL.Context` instances define the parameters for setting
@@ -850,6 +945,12 @@ class Context:
                    DTLS_METHOD, DTLS_CLIENT_METHOD, or DTLS_SERVER_METHOD.
                    SSLv23_METHOD, TLSv1_METHOD, etc. are deprecated and should
                    not be used.
+
+    :param rotating_identity: When ``True``, create a TLS 1.2 server Context
+        whose certificate and private key are published through
+        :meth:`rotate_server_identity`.  Each Connection claims the current
+        generation and keeps that identity for its lifetime.  This mode is
+        only supported with :data:`TLSv1_2_METHOD`.
     """
 
     _methods: typing.ClassVar[
@@ -867,9 +968,15 @@ class Context:
         DTLS_CLIENT_METHOD: (_lib.DTLS_client_method, None),
     }
 
-    def __init__(self, method: int) -> None:
+    def __init__(self, method: int, rotating_identity: bool = False) -> None:
         if not isinstance(method, int):
             raise TypeError("method must be an integer")
+        if not isinstance(rotating_identity, bool):
+            raise ValueError("rotating_identity must be a boolean")
+        if rotating_identity and method != TLSv1_2_METHOD:
+            raise ValueError(
+                "rotating_identity is only supported with TLSv1_2_METHOD"
+            )
 
         try:
             method_func, version = self._methods[method]
@@ -885,6 +992,10 @@ class Context:
 
         self._context = context
         self._used = False
+        self._rotating_identity = rotating_identity
+        self._identity_lock = threading.Lock()
+        self._identity_generation = 0
+        self._current_identity: _RotatingServerIdentity | None = None
         self._passphrase_helper: _PassphraseHelper | None = None
         self._passphrase_callback: _PassphraseCallback[Any] | None = None
         self._passphrase_userdata: Any | None = None
@@ -915,6 +1026,89 @@ class Context:
         if version is not None:
             self.set_min_proto_version(version)
             self.set_max_proto_version(version)
+
+        if rotating_identity:
+            # Do not resume sessions across identity generations.  A resumed
+            # TLS 1.2 handshake would otherwise omit the claimed certificate.
+            _lib.SSL_CTX_set_session_cache_mode(self._context, SESS_CACHE_OFF)
+            _lib.SSL_CTX_set_options(self._context, OP_NO_TICKET)
+
+    def identity_generation(self) -> int | None:
+        """
+        Return the currently published rotating identity generation.
+
+        A non-rotating :class:`Context` always returns :data:`None`.  A
+        rotating context starts at generation ``0``, which is a placeholder
+        and cannot be used to construct a :class:`Connection`.  The first
+        successful rotation publishes generation ``1``.
+        """
+        if not self._rotating_identity:
+            return None
+        with self._identity_lock:
+            return self._identity_generation
+
+    def _claim_server_identity(self) -> _RotatingServerIdentity:
+        if not self._rotating_identity:
+            raise ValueError(
+                "Context is not configured with rotating_identity=True"
+            )
+
+        with self._identity_lock:
+            identity = self._current_identity
+            if identity is None:
+                raise ValueError(
+                    "No server identity has been published; call "
+                    "rotate_server_identity() with expected_generation=0 "
+                    "before creating a Connection"
+                )
+            return identity
+
+    def rotate_server_identity(
+        self,
+        cert_pem: bytes,
+        key_pem: bytes,
+        *,
+        expected_generation: int,
+    ) -> int:
+        """
+        Publish a new immutable server certificate and private key generation.
+
+        *cert_pem* and *key_pem* must each be PEM-encoded bytes containing
+        the certificate and the matching unencrypted private key.
+
+        *expected_generation* is an optimistic concurrency token.  It must
+        equal the context's current generation (initially ``0``).  On
+        success the generation is incremented and the new generation number
+        is returned.  Failed validation, a mismatched generation, or an
+        invalid/mismatched PEM pair leaves the current identity and
+        generation unchanged.
+
+        Connections already created keep the generation they claimed, even
+        after this context publishes a newer identity.
+        """
+        if not self._rotating_identity:
+            raise ValueError(
+                "rotate_server_identity() requires a Context created with "
+                "rotating_identity=True and SSL.TLSv1_2_METHOD"
+            )
+
+        expected = _validate_expected_generation(expected_generation)
+        identity = _build_rotating_server_identity(
+            cert_pem, key_pem, expected + 1
+        )
+
+        with self._identity_lock:
+            if expected != self._identity_generation:
+                raise ValueError(
+                    f"expected generation {expected} does not match current "
+                    f"generation {self._identity_generation}"
+                )
+
+            new_generation = self._identity_generation + 1
+            identity.generation = new_generation
+            self._current_identity = identity
+            self._identity_generation = new_generation
+            return new_generation
 
     @_require_not_used
     def set_min_proto_version(self, version: int) -> None:
@@ -1107,6 +1301,7 @@ class Context:
                 self.load_verify_locations(None, capath)
                 break
 
+    @_require_rotating_identity_mutation_allowed
     @_require_not_used
     def use_certificate_chain_file(self, certfile: _StrOrBytesPath) -> None:
         """
@@ -1125,6 +1320,7 @@ class Context:
         if not result:
             _raise_current_error()
 
+    @_require_rotating_identity_mutation_allowed
     @_require_not_used
     def use_certificate_file(
         self, certfile: _StrOrBytesPath, filetype: int = FILETYPE_PEM
@@ -1150,6 +1346,7 @@ class Context:
         if not use_result:
             _raise_current_error()
 
+    @_require_rotating_identity_mutation_allowed
     @_require_not_used
     def use_certificate(self, cert: X509 | x509.Certificate) -> None:
         """
@@ -1175,6 +1372,7 @@ class Context:
         if not use_result:
             _raise_current_error()
 
+    @_require_rotating_identity_mutation_allowed
     @_require_not_used
     def add_extra_chain_cert(self, certobj: X509 | x509.Certificate) -> None:
         """
@@ -1208,6 +1406,7 @@ class Context:
 
         _raise_current_error()
 
+    @_require_rotating_identity_mutation_allowed
     @_require_not_used
     def use_privatekey_file(
         self, keyfile: _StrOrBytesPath, filetype: int = FILETYPE_PEM
@@ -1233,6 +1432,7 @@ class Context:
         if not use_result:
             self._raise_passphrase_exception()
 
+    @_require_rotating_identity_mutation_allowed
     @_require_not_used
     def use_privatekey(self, pkey: _PrivateKey | PKey) -> None:
         """
@@ -1961,6 +2161,15 @@ class Connection:
         if not isinstance(context, Context):
             raise TypeError("context must be a Context instance")
 
+        # Claim the published generation atomically before marking the
+        # Context as used.  A generation-0 rotating context has no identity
+        # and therefore cannot create a Connection.
+        claimed_identity = (
+            context._claim_server_identity()
+            if context._rotating_identity
+            else None
+        )
+
         context._used = True
 
         ssl = _lib.SSL_new(context._context)
@@ -1972,6 +2181,29 @@ class Connection:
         _lib.SSL_set_mode(self._ssl, _lib.SSL_MODE_AUTO_RETRY)
         self._context = context
         self._app_data = None
+        self._rotating_identity = context._rotating_identity
+        self._server_identity = claimed_identity
+        self._identity_generation: int | None = (
+            claimed_identity.generation
+            if claimed_identity is not None
+            else None
+        )
+
+        if claimed_identity is not None:
+            # Pin this Connection to the generation it claimed.  Rotating the
+            # Context later publishes a new identity but never mutates this
+            # SSL object's certificate or private key.
+            certificate_result = _lib.SSL_use_certificate(
+                self._ssl, claimed_identity.certificate._x509
+            )
+            if not certificate_result:
+                _raise_current_error()
+
+            private_key_result = _lib.SSL_use_PrivateKey(
+                self._ssl, claimed_identity.private_key._pkey
+            )
+            if not private_key_result:
+                self._context._raise_passphrase_exception()
 
         # References to strings used for Application Layer Protocol
         # Negotiation. These strings get copied at some point but it's well
@@ -2179,6 +2411,17 @@ class Connection:
         """
         return self._context
 
+    def identity_generation(self) -> int | None:
+        """
+        Return the rotating identity generation claimed by this Connection.
+
+        For a Connection created from a rotating identity Context this is the
+        generation that was current when the Connection was constructed and
+        remains fixed even if the Context is rotated later.  Connections from
+        a non-rotating Context return :data:`None`.
+        """
+        return self._identity_generation
+
     def set_context(self, context: Context) -> None:
         """
         Switch this connection to a new session context.
@@ -2186,6 +2429,12 @@ class Connection:
         :param context: A :class:`Context` instance giving the new session
             context to use.
         """
+        if self._rotating_identity:
+            raise ValueError(
+                "set_context() is disabled for Connections using a rotating "
+                "identity Context"
+            )
+
         if not isinstance(context, Context):
             raise TypeError("context must be a Context instance")
 
@@ -2261,6 +2510,12 @@ class Connection:
         :param cert: The X509 object
         :return: None
         """
+        if self._rotating_identity:
+            raise ValueError(
+                "use_certificate() is disabled for Connections using a "
+                "rotating identity Context; the claimed generation is pinned"
+            )
+
         # Mirrored from Context.use_certificate
         if not isinstance(cert, X509):
             cert = X509.from_cryptography(cert)
@@ -2285,6 +2540,12 @@ class Connection:
         :param pkey: The PKey object
         :return: None
         """
+        if self._rotating_identity:
+            raise ValueError(
+                "use_privatekey() is disabled for Connections using a "
+                "rotating identity Context; the claimed generation is pinned"
+            )
+
         # Mirrored from Context.use_privatekey
         if not isinstance(pkey, PKey):
             pkey = PKey.from_cryptography_key(pkey)
@@ -3152,6 +3413,12 @@ class Connection:
 
         :return: None
         """
+        if self._rotating_identity:
+            raise ValueError(
+                "set_connect_state() is disabled for Connections using a "
+                "rotating server identity Context"
+            )
+
         _lib.SSL_set_connect_state(self._ssl)
 
     def get_session(self) -> Session | None:
@@ -3186,6 +3453,12 @@ class Connection:
 
         .. versionadded:: 0.14
         """
+        if self._rotating_identity:
+            raise ValueError(
+                "set_session() is disabled for Connections using a rotating "
+                "identity Context; session reuse is disabled"
+            )
+
         if self._revocation_policy is not None:
             raise ValueError(
                 "set_session() is not supported on a Connection configured "
